@@ -1,0 +1,4 @@
+pyrofork>=2.3
+tgcrypto>=1.2.5
+python-dotenv>=1.0
+cryptography>=42.0
