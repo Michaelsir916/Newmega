@@ -296,7 +296,16 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
 
     @bot.on_message(private & filters.text & in_flow & ~filters.command(["cancel", "addsession"]), group=-1)
     async def on_flow_text(_, m):
+        try:
+            await _flow_step(m)
+        except Exception as exc:
+            log.exception("login flow step failed")
+            flows.pop(m.from_user.id, None)
+            await m.reply_text(f"❌ Error: {esc(exc)}")
+        # Must come last: in Pyrogram this raises, and nothing after it would run.
         m.stop_propagation()
+
+    async def _flow_step(m):
         uid = m.from_user.id
         flow = flows[uid]
         text = m.text.strip()

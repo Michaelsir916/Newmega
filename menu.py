@@ -278,7 +278,16 @@ def register_menu(bot, cfg, db, crypto, pool, mega, mgr, flows, awaiting, user_o
 
     @bot.on_message(private & filters.text & in_await & ~filters.regex(r"^/"), group=-1)
     async def on_prompt_answer(_, m):
+        try:
+            await _prompt_step(m)
+        except Exception as exc:
+            log.exception("prompt answer failed")
+            awaiting.pop(m.from_user.id, None)
+            await m.reply_text(f"❌ Error: {esc(exc)}", reply_markup=kb([BACK]))
+        # Must come last: in Pyrogram this raises, and nothing after it would run.
         m.stop_propagation()
+
+    async def _prompt_step(m):
         uid = m.from_user.id
         st = awaiting[uid]
         text = m.text.strip()

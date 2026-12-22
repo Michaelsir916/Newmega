@@ -1,0 +1,14 @@
+# secrets and runtime data: never commit these
+.env
+data/
+*.session
+*.session-journal
+*.db
+*.db-wal
+*.db-shm
+
+# python
+venv/
+.venv/
+__pycache__/
+*.pyc
