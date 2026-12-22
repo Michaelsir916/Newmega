@@ -53,7 +53,11 @@ Check `megadl --version`: it should be 1.11 or newer. Run it under systemd with 
 
 ## Using the bot
 
-1. In the bot (as admin): `/addchannel -100123456789` (or `@username`). The bot reports which sessions are admins there.
+Send `/start` (or `/menu`) for the button menu: New download, Status, Queue (tap a job to cancel or retry it),
+Pause/Resume, and for admins Channels, MEGA accounts, Sessions and Users. You only type when the bot needs a
+value, such as a channel id, an e-mail or a caption template. The slash commands below still work too.
+
+1. In the bot (as admin): Menu → Channels → Add channel, or `/addchannel -100123456789` (or `@username`). The bot reports which sessions are admins there.
 2. Optional: `/addmega email password` for extra MEGA quota (the message is deleted right away and the login is tested).
 3. Send a MEGA link. Pick channel(s), press **Start**.
 4. Watch the progress message. `/queue`, `/status`, `/pause`, `/resume`, `/cancel <job>`, `/retry <job>`.

@@ -6,6 +6,7 @@ import sqlite3
 import time
 import uuid
 
+import menu
 from mega import MegaError, find_links
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -17,6 +18,7 @@ log = logging.getLogger("handlers")
 HELP = """<b>MEGA → Telegram uploader</b>
 
 Send a MEGA file or folder link, pick the channel(s) and press Start.
+Everything below is also available as buttons: send /menu.
 
 <b>Jobs</b>
 /queue · recent jobs
@@ -43,6 +45,7 @@ Template fields: {title} {name} {folder} {size} {part} {se}
 def register(bot, cfg, db, crypto, pool, mega, mgr):
     pending: dict[str, dict] = {}  # link previews waiting for a channel choice
     flows: dict[int, LoginFlow] = {}  # in-progress /addsession logins
+    awaiting: dict[int, dict] = {}  # menu prompts waiting for a typed answer
 
     # ------------------------------------------------------------ filters
     admin = filters.create(lambda _, __, m: bool(m.from_user) and m.from_user.id in cfg.admin_ids, "admin")
@@ -66,11 +69,11 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
             return None
 
     # --------------------------------------------------------- basic info
-    @bot.on_message(filters.command(["start", "help"]) & private & user_ok)
+    @bot.on_message(filters.command("help") & private & user_ok)
     async def cmd_help(_, m):
         await m.reply_text(HELP)
 
-    @bot.on_message(filters.command(["start", "help"]) & private & ~user_ok)
+    @bot.on_message(filters.command(["start", "help", "menu"]) & private & ~user_ok)
     async def cmd_denied(_, m):
         await m.reply_text(f"Not authorised. Ask an admin to /allow your id: <code>{m.from_user.id}</code>")
 
@@ -127,6 +130,8 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
     @bot.on_message(filters.command("cancel") & private & user_ok)
     async def cmd_cancel(_, m):
         uid = m.from_user.id
+        if awaiting.pop(uid, None) is not None:
+            return await m.reply_text("Cancelled.")
         if uid in flows:
             await flows.pop(uid).close()
             return await m.reply_text("Login cancelled.")
@@ -261,6 +266,7 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
     # ---------------------------------------------------- Telegram sessions
     @bot.on_message(filters.command("addsession") & private & admin)
     async def cmd_addsession(_, m):
+        awaiting.pop(m.from_user.id, None)
         old = flows.pop(m.from_user.id, None)
         if old:
             await old.close()
@@ -385,7 +391,7 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
             }
             await note.edit_text(_preview(pending[token]), reply_markup=_keyboard(token))
 
-    @bot.on_callback_query(user_ok)
+    @bot.on_callback_query(user_ok & filters.regex(r"^(t|go|no|cancel|retry):"))
     async def on_callback(_, q):
         action, _, rest = q.data.partition(":")
         uid = q.from_user.id
@@ -427,3 +433,5 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
                                for f in entry["files"]])
             await q.answer("Started")
             await q.message.edit_text(f"📦 Job #{jid} queued with {len(entry['files'])} file(s). Progress appears here.")
+
+    menu.register_menu(bot, cfg, db, crypto, pool, mega, mgr, flows, awaiting, user_ok, HELP)
