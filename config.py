@@ -58,6 +58,7 @@ class Config:
     queue_ahead: int
     retry_limit: int
     min_free_gb: float
+    strict_order: bool
     progress_interval: int
 
     use_anonymous: bool
@@ -99,6 +100,7 @@ def load() -> Config:
         queue_ahead=max(1, _num("QUEUE_AHEAD", 3)),
         retry_limit=max(1, _num("RETRY_LIMIT", 4)),
         min_free_gb=_num("MIN_FREE_GB", 5.0, float),
+        strict_order=_bool("STRICT_ORDER", True),
         progress_interval=max(3, _num("PROGRESS_INTERVAL", 5)),
         use_anonymous=_bool("USE_ANONYMOUS_MEGA", True),
         mega_cooldown_hours=_num("MEGA_COOLDOWN_HOURS", 6.0, float),

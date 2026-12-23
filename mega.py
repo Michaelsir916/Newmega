@@ -73,6 +73,11 @@ def canonical(kind: str, ident: str, key: str) -> str:
     return f"https://mega.nz/#{'F' if kind == 'folder' else ''}!{ident}!{key}"
 
 
+def new_style(kind: str, ident: str, key: str) -> str:
+    """Newer URL style: https://mega.nz/folder/ID#KEY"""
+    return f"https://mega.nz/{kind}/{ident}#{key}"
+
+
 def find_links(text: str) -> list[str]:
     seen, out = set(), []
     for m in re.finditer(r"https?://" + _HOST + r"/[^\s<>\"')]+", text):
@@ -187,12 +192,29 @@ class MegaPool:
         if kind == "file":
             # megatools cannot list a single file link; name and size are learned on download.
             return [MegaFile(handle=ident, path="", name=f"file-{ident}", size=0)]
-        rc, out, err = await run_cmd(self.cfg.megals_bin, "-l", "-R", link, timeout=180)
-        files = parse_megals(out)
-        if rc != 0 or not files:
-            detail = (err or out).strip().splitlines()[-1:] or ["no files found"]
-            raise MegaError(f"Could not list the folder: {detail[0][:200]}")
-        return files
+        # Different megatools versions understand different link styles and command names,
+        # so try every combination until one returns files.
+        megatools = getattr(self.cfg, "megatools_bin", "megatools")
+        forms = [link, new_style(kind, ident, key)]
+        commands = [[self.cfg.megals_bin, "-l", "-R"], [megatools, "ls", "-l", "-R"]]
+        problems = []
+        for cmd in commands:
+            for form in forms:
+                try:
+                    rc, out, err = await run_cmd(*cmd, form, timeout=180)
+                except OSError:
+                    problems.append(f"{cmd[0]}: not installed")
+                    break  # same binary, skip the other link style
+                except asyncio.TimeoutError:
+                    problems.append(f"{' '.join(cmd[:2])}: timed out")
+                    continue
+                files = parse_megals(out)
+                if rc == 0 and files:
+                    return files
+                text = (err or out).strip().splitlines()
+                problems.append(f"{' '.join(cmd[:2])} {'new' if form != link else 'old'} link: "
+                                f"{(text[-1] if text else 'no output')[:120]}")
+        raise MegaError("Could not list the folder. " + " | ".join(problems[-4:]))
 
     async def test_login(self, email: str, password: str):
         slot = Slot(-1, email, password)

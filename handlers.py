@@ -7,8 +7,10 @@ import time
 import uuid
 
 import menu
+import picker
 from mega import MegaError, find_links
 from pyrogram import filters
+from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sessions import LoginFlow
 from utils import esc, human_size, human_time, mask_email, path_sort_key
@@ -344,19 +346,22 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
 
     # ----------------------------------------------- link -> job creation
     def _preview(entry) -> str:
-        files = entry["files"]
-        known = sum(f.size for f in files)
-        groups: dict[str, list] = {}
-        for f in files:
-            g = groups.setdefault(os.path.dirname(f.path) or "(root)", [0, 0])
-            g[0] += 1
-            g[1] += f.size
-        size_txt = human_size(known) if known else "size unknown until download"
-        lines = [f"🔗 <b>{esc(entry['title'])}</b>", f"{len(files)} file(s) · {size_txt}"]
-        for name, (n, size) in list(groups.items())[:8]:
-            lines.append(f"• {esc(name[-45:])}: {n} file(s), {human_size(size)}")
-        if len(groups) > 8:
-            lines.append(f"… and {len(groups) - 8} more folders")
+        tree = entry.get("tree")
+        if tree is None:  # single file link: name and size are only known once the download starts
+            lines = [f"🔗 <b>{esc(entry['title'])}</b>", "1 file · size unknown until download"]
+        else:
+            count, size = tree.totals(entry["sel"])
+            head = f"{count} video(s) · {human_size(size)}"
+            if entry.get("skipped"):
+                head += f" · {entry['skipped']} non-video file(s) ignored"
+            lines = [f"🔗 <b>{esc(entry['title'])}</b>", head]
+            groups = tree.group_summary(entry["sel"])
+            for name, n, gsize in groups[:8]:
+                lines.append(f"• {esc(name[-45:])}: {n} video(s), {human_size(gsize)}")
+            if len(groups) > 8:
+                lines.append(f"… and {len(groups) - 8} more folders")
+            if tree.has_subdirs:
+                lines.append(f"📁 Folder headers in the channel: {'ON' if entry['headers'] else 'OFF'}")
         lines.append("\nChoose the destination channel(s):")
         return "\n".join(lines)
 
@@ -366,9 +371,22 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
         for ch in db.list_channels():
             mark = "✅" if ch["chat_id"] in entry["selected"] else "⬜"
             rows.append([InlineKeyboardButton(f"{mark} {ch['title'][:30]}", callback_data=f"t:{token}:{ch['chat_id']}")])
+        tree = entry.get("tree")
+        if tree is not None and tree.has_subdirs:
+            on = entry["headers"]
+            rows.append([InlineKeyboardButton(f"📁 Folder headers: {'ON ✅' if on else 'OFF ⬜'}",
+                                              callback_data=f"h:{token}")])
         rows.append([InlineKeyboardButton("▶ Start", callback_data=f"go:{token}"),
                      InlineKeyboardButton("✖ Cancel", callback_data=f"no:{token}")])
+        if tree is not None and tree.has_subdirs:
+            rows.append([InlineKeyboardButton("⬅ Back to folders", callback_data=f"bk:{token}")])
         return InlineKeyboardMarkup(rows)
+
+    async def _edit_view(message, text, markup):
+        try:
+            await message.edit_text(text, reply_markup=markup)
+        except MessageNotModified:
+            pass
 
     @bot.on_message(private & filters.text & user_ok & ~filters.regex(r"^/") & filters.regex(r"mega\.(nz|io|co\.nz)/"))
     async def on_links(_, m):
@@ -391,16 +409,64 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
                 log.exception("scan failed")
                 await note.edit_text(f"❌ Unexpected error: {esc(exc)}")
                 continue
-            files.sort(key=lambda f: path_sort_key(f.path or f.name))
-            title = files[0].path.split("/")[0] if "#F!" in link and files[0].path else "Single file"
-            token = uuid.uuid4().hex[:8]
-            pending[token] = {
-                "user": m.from_user.id, "link": link, "files": files, "title": title,
-                "selected": {default["chat_id"]} if default else set(), "created": time.time(),
-            }
-            await note.edit_text(_preview(pending[token]), reply_markup=_keyboard(token))
 
-    @bot.on_callback_query(user_ok & filters.regex(r"^(t|go|no|cancel|retry):"))
+            is_folder = "#F!" in link
+            skipped, tree = 0, None
+            if is_folder:  # only videos are uploaded; texts, images, subtitles... are ignored
+                videos = [f for f in files if picker.is_video(f.name)]
+                skipped = len(files) - len(videos)
+                if not videos:
+                    await note.edit_text(f"❌ No video files in this folder ({len(files)} other file(s) found).")
+                    continue
+                files = videos
+            files.sort(key=lambda f: path_sort_key(f.path or f.name))
+            if is_folder:
+                tree = picker.Tree(files)
+            token = uuid.uuid4().hex[:8]
+            entry = {
+                "token": token, "user": m.from_user.id, "link": link, "files": files,
+                "title": tree.root_name if tree else "Single file", "tree": tree,
+                "sel": set(range(len(files))), "skipped": skipped,
+                "stage": "pick" if tree and tree.has_subdirs else "chan",
+                "headers": bool(tree and tree.has_subdirs), "view": {"dir": 0, "page": 0},
+                "selected": {default["chat_id"]} if default else set(), "created": time.time(),
+                "chat_id": note.chat.id, "msg_id": note.id,
+            }
+            pending[token] = entry
+            if entry["stage"] == "pick":
+                text, markup = picker.render(entry)
+            else:
+                text, markup = _preview(entry), _keyboard(token)
+            await note.edit_text(text, reply_markup=markup)
+
+    # ---- typed words filter the folder picker ("Season 2", "-Extras")
+    def _picking_entry(uid):
+        mine = [e for e in pending.values() if e["user"] == uid and e["stage"] == "pick"]
+        return max(mine, key=lambda e: e["created"]) if mine else None
+
+    picking = filters.create(lambda _, __, m: bool(m.from_user) and _picking_entry(m.from_user.id) is not None,
+                             "picking")
+
+    @bot.on_message(private & filters.text & user_ok & picking & ~filters.regex(r"^/")
+                    & ~filters.regex(r"mega\.(nz|io|co\.nz)/"))
+    async def on_keyword(_, m):
+        entry = _picking_entry(m.from_user.id)
+        if entry is None:
+            return
+        result = entry["tree"].apply_keywords(m.text)
+        await _del(m)
+        if not result:
+            return await m.reply_text(f"Nothing matches “{esc(m.text[:40])}”. Your selection is unchanged.")
+        entry["sel"] = result
+        entry["view"] = {"dir": 0, "page": 0}
+        entry["created"] = time.time()
+        text, markup = picker.render(entry)
+        try:
+            await bot.edit_message_text(entry["chat_id"], entry["msg_id"], text, reply_markup=markup)
+        except MessageNotModified:
+            pass
+
+    @bot.on_callback_query(user_ok & filters.regex(r"^(t|go|no|cancel|retry|p|h|bk):"))
     async def on_callback(_, q):
         action, _, rest = q.data.partition(":")
         uid = q.from_user.id
@@ -421,7 +487,50 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
         entry = pending.get(token)
         if not entry or entry["user"] != uid:
             return await q.answer("This selection expired. Send the link again.", show_alert=True)
+        entry["created"] = time.time()
 
+        if action == "p":  # folder picker
+            tree = entry.get("tree")
+            if tree is None:
+                return await q.answer()
+            cmd, _, arg = extra.partition(":")
+            num = _int(arg)
+            sel, view = entry["sel"], entry["view"]
+            valid = num is not None and 0 <= num < len(tree.dirs)
+            if cmd == "t" and valid:
+                tree.toggle(num, sel)
+            elif cmd == "f" and valid:
+                tree.toggle_direct(num, sel)
+            elif cmd == "o" and valid:
+                view.update(dir=num, page=0)
+            elif cmd == "u":
+                view.update(dir=tree.parent[view["dir"]] or 0, page=0)
+            elif cmd == "pg" and num is not None:
+                view["page"] = max(0, num)
+            elif cmd == "all":
+                sel.update(range(len(tree.files)))
+            elif cmd == "none":
+                sel.clear()
+            elif cmd == "next":
+                if not sel:
+                    return await q.answer("Tick at least one folder first.", show_alert=True)
+                entry["stage"] = "chan"
+                await q.answer()
+                return await _edit_view(q.message, _preview(entry), _keyboard(token))
+            await q.answer()
+            text, markup = picker.render(entry)
+            return await _edit_view(q.message, text, markup)
+        if action == "h":
+            entry["headers"] = not entry["headers"]
+            await q.answer()
+            return await _edit_view(q.message, _preview(entry), _keyboard(token))
+        if action == "bk":
+            await q.answer()
+            if entry.get("tree") is None:
+                return
+            entry["stage"] = "pick"
+            text, markup = picker.render(entry)
+            return await _edit_view(q.message, text, markup)
         if action == "t":
             cid = _int(extra)
             if db.get_channel(cid):
@@ -435,12 +544,20 @@ def register(bot, cfg, db, crypto, pool, mega, mgr):
         if action == "go":
             if not entry["selected"]:
                 return await q.answer("Select at least one channel.", show_alert=True)
+            tree = entry.get("tree")
+            if tree is not None:
+                rows = tree.job_files(entry["sel"])
+            else:
+                rows = [{"handle": f.handle, "path": f.path, "name": f.name, "size": f.size}
+                        for f in entry["files"]]
+            if not rows:
+                return await q.answer("Nothing selected.", show_alert=True)
             pending.pop(token, None)
+            headers = int(bool(tree is not None and tree.has_subdirs and entry["headers"]))
             jid = db.add_job(uid, entry["link"], entry["title"], json.dumps(sorted(entry["selected"])),
-                             q.message.chat.id, q.message.id)
-            db.add_files(jid, [{"handle": f.handle, "path": f.path, "name": f.name, "size": f.size}
-                               for f in entry["files"]])
+                             q.message.chat.id, q.message.id, headers=headers)
+            db.add_files(jid, rows)
             await q.answer("Started")
-            await q.message.edit_text(f"📦 Job #{jid} queued with {len(entry['files'])} file(s). Progress appears here.")
+            await q.message.edit_text(f"📦 Job #{jid} queued with {len(rows)} file(s). Progress appears here.")
 
     menu.register_menu(bot, cfg, db, crypto, pool, mega, mgr, flows, awaiting, user_ok, HELP)

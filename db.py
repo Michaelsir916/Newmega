@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL DEFAULT 'running',
     created REAL NOT NULL,
     chat_id INTEGER,
-    msg_id INTEGER
+    msg_id INTEGER,
+    headers INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +76,10 @@ class DB:
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(SCHEMA)
+            # databases created by older versions have no `headers` column
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+            if "headers" not in cols:
+                self.conn.execute("ALTER TABLE jobs ADD COLUMN headers INTEGER NOT NULL DEFAULT 0")
 
     # ---- helpers -----------------------------------------------------
     def _all(self, sql, args=()):
@@ -197,10 +202,10 @@ class DB:
         self._run("UPDATE tg_sessions SET bytes_up=bytes_up+? WHERE id=?", (n, sid))
 
     # ---- jobs --------------------------------------------------------
-    def add_job(self, user_id, link, title, channels_json, chat_id=None, msg_id=None):
+    def add_job(self, user_id, link, title, channels_json, chat_id=None, msg_id=None, headers=0):
         return self._run(
-            "INSERT INTO jobs(user_id,link,title,channels,created,chat_id,msg_id) VALUES(?,?,?,?,?,?,?)",
-            (user_id, link, title, channels_json, time.time(), chat_id, msg_id),
+            "INSERT INTO jobs(user_id,link,title,channels,created,chat_id,msg_id,headers) VALUES(?,?,?,?,?,?,?,?)",
+            (user_id, link, title, channels_json, time.time(), chat_id, msg_id, int(bool(headers))),
         )
 
     def get_job(self, job_id):
@@ -268,6 +273,22 @@ class DB:
 
     def reset_inflight(self):
         self._run("UPDATE files SET status='pending' WHERE status IN ('downloading','downloaded','uploading')")
+
+    def has_active_before(self, job_id, ord_):
+        """True while an earlier file of the job is still pending, downloading, waiting or uploading."""
+        marks = ",".join("?" * len(ACTIVE))
+        row = self._one(
+            f"SELECT 1 AS x FROM files WHERE job_id=? AND ord<? AND status IN ({marks}) LIMIT 1",
+            (job_id, ord_, *ACTIVE),
+        )
+        return row is not None
+
+    def peek_pending(self):
+        """The file claim_pending() would take next, without taking it."""
+        return self._one(
+            "SELECT f.job_id AS job_id, f.ord AS ord FROM files f JOIN jobs j ON j.id=f.job_id "
+            "WHERE f.status='pending' AND j.status='running' ORDER BY j.id, f.ord, f.id LIMIT 1"
+        )
 
     def job_counts(self, job_id):
         rows = self._all("SELECT status, COUNT(*) AS n FROM files WHERE job_id=? GROUP BY status", (job_id,))

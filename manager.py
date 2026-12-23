@@ -1,4 +1,4 @@
-"""The pipeline: MEGA download workers -> bounded queue -> per-session Telegram upload workers."""
+"""The pipeline: MEGA download workers -> ordered ready list -> per-session Telegram upload workers."""
 import asyncio
 import json
 import logging
@@ -28,7 +28,7 @@ class Manager:
         self.paused = False
         self.disk_low = False
         self.quota_wait = 0.0  # >0: seconds until a MEGA slot frees, -1: no slot configured
-        self.up_q: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_ahead)
+        self.ready: dict[int, str] = {}  # downloaded files waiting for an upload worker: file id -> path
         self.progress: dict[int, dict] = {}
         self.dl_tasks: dict[int, asyncio.Task] = {}
         self.cancelled_jobs: set[int] = set()
@@ -90,7 +90,7 @@ class Manager:
             "disk_low": self.disk_low,
             "downloading": phases.count("download"),
             "uploading": phases.count("upload"),
-            "waiting_uploads": self.up_q.qsize(),
+            "waiting_uploads": len(self.ready),
             "quota_wait": self.quota_wait,
             "sessions": len(self.pool.handles),
         }
@@ -123,7 +123,7 @@ class Manager:
                 if not self._disk_ok():
                     await asyncio.sleep(10)
                     continue
-                if self.up_q.full():
+                if len(self.ready) >= self.cfg.queue_ahead and not self._blocks_ready():
                     await asyncio.sleep(1)
                     continue
                 f = self.db.claim_pending()
@@ -210,20 +210,69 @@ class Manager:
         self.mega.add_bytes(slot, actual)
         self.db.set_file(fid, status="downloaded", size=actual, name=os.path.basename(path))
         self.progress.pop(fid, None)
-        await self.up_q.put((fid, path))
+        self.ready[fid] = path
+
+    def _blocks_ready(self) -> bool:
+        """True if the next file to download comes before a file that is already waiting. The waiting
+        file cannot be posted until it is done (strict order), so it must not be held back by a full queue,
+        for example after /retry of an early file."""
+        nxt = self.db.peek_pending()
+        if not nxt:
+            return False
+        for fid in self.ready:
+            f = self.db.get_file(fid)
+            if f and f["job_id"] == nxt["job_id"] and f["ord"] > nxt["ord"]:
+                return True
+        return False
 
     # --------------------------------------------------------------- upload
+    async def _take_ready(self):
+        """Next file to upload. With STRICT_ORDER a file waits until every earlier file of its job has
+        finished (or failed), so videos are posted in the order of the folder, whatever finished downloading first."""
+        while True:
+            best = None
+            for fid in list(self.ready):
+                f = self.db.get_file(fid)
+                if not f:
+                    self.ready.pop(fid, None)
+                    continue
+                if (self.cfg.strict_order and f["status"] != "cancelled"
+                        and self.db.has_active_before(f["job_id"], f["ord"])):
+                    continue
+                key = (f["job_id"], f["ord"])
+                if best is None or key < best[0]:
+                    best = (key, fid)
+            if best:
+                fid = best[1]
+                return fid, self.ready.pop(fid)
+            await asyncio.sleep(0.5)
+
     async def _up_worker(self, handle):
         while True:
-            fid, path = await self.up_q.get()
+            fid, path = await self._take_ready()
             try:
                 await self._upload_one(handle, fid, path)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("upload worker error")
-            finally:
-                self.up_q.task_done()
+
+    async def _post_header(self, handle, job, f, chat_id):
+        """A '📁 Folder name' message, once per folder and channel, right before its first video."""
+        if not job.get("headers") or not f["path"]:
+            return
+        folder = os.path.dirname(f["path"])
+        parts = folder.split("/")
+        if not parts[0]:
+            return
+        text = parts[0] if len(parts) == 1 else " / ".join(parts[1:])
+        key = f"hdr:{f['job_id']}:{folder}"
+        if self.db.is_uploaded(key, chat_id):
+            return
+        msg = await self._retry(
+            lambda: handle.client.send_message(chat_id, f"📁 {text}", parse_mode=ParseMode.DISABLED),
+            f["job_id"])
+        self.db.mark_uploaded(key, chat_id, msg.id)
 
     async def _retry(self, fn, jid):
         attempt = 0
@@ -291,6 +340,8 @@ class Manager:
                 label = f["name"] + (f" ({idx}/{len(parts)})" if len(parts) > 1 else "")
                 first = None  # upload once, copy to the other channels
                 for chat_id in pending:
+                    if idx == 1:
+                        await self._post_header(handle, job, f, chat_id)
                     ch = self.db.get_channel(chat_id) or {}
                     caption = build_caption(
                         ch.get("caption") or "{title}", name=f["name"], folder=folder,
