@@ -1,17 +1,23 @@
-"""MEGA support: link parsing, folder listing (megals), downloading (megadl) and the account/quota pool.
+"""MEGA support: link parsing, folder listing, downloading (megadl) and the account/quota pool.
 
-Uses megatools (megadl / megals). Credentials are passed through a temporary 0600 config file,
-never on the command line, so they do not show up in `ps`.
+Folder links are listed through MEGA's public API (this gives file sizes too), with
+`megatools dl --list` as a fallback. megals / `megatools ls` cannot read link contents, they only list
+your own account. Downloads use megatools. Credentials are passed through a temporary 0600 config
+file, never on the command line, so they do not show up in `ps`.
 """
 import asyncio
+import base64
 import contextlib
+import json
 import logging
 import os
 import re
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from utils import dir_size, run_cmd
 
 log = logging.getLogger("mega")
@@ -20,11 +26,15 @@ _HOST = r"mega\.(?:nz|io|co\.nz)"
 _NEW = re.compile(_HOST + r"/(file|folder)/([\w-]+)#([\w-]+)")
 _OLD = re.compile(_HOST + r"/#(F?)!([\w-]+)!([\w-]+)")
 _QUOTA = re.compile(r"quota|bandwidth|over\s*limit|limit exceeded|transfer limit|EOVERQUOTA|\b509\b", re.I)
-# megals --long row: HANDLE OWNER TYPE SIZE DATE PATH   (type 0 = file)
-_LS_ROW = re.compile(
-    r"^(?P<h>\S+)\s+(?P<owner>\S+)\s+(?P<type>\d)\s+(?P<size>\d+)\s+"
-    r"(?P<date>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2})?)\s+(?P<path>\S.*)$"
-)
+# `megatools dl --list` line: "<link to that node> <path>", folders end with "/", no sizes
+_LIST_LINE = re.compile(r"^(https?://\S+)\s+(.+)$")
+_FILE_IN_LINK = re.compile(r"/file/([\w-]+)$")
+_NEW_NODE = re.compile(r"^https://mega\.nz/folder/([\w-]+)#([\w-]+)/file/([\w-]+)$")
+API_URL = "https://g.api.mega.co.nz/cs"
+_API_ERRORS = {
+    -3: "temporary server error", -4: "rate limited by MEGA", -9: "folder not found or removed",
+    -11: "access denied", -16: "link blocked by MEGA", -18: "temporarily unavailable",
+}
 
 
 class MegaError(Exception):
@@ -92,20 +102,103 @@ def find_links(text: str) -> list[str]:
 
 
 def node_link(folder_link: str, handle: str) -> str:
-    """Link to a single file inside a folder link."""
+    """Link to a single file inside a folder link (megatools 1.11 style)."""
     kind, ident, key = parse_link(folder_link)
-    return f"https://mega.nz/#F!{ident}!{key}!{handle}"
+    return f"{new_style('folder', ident, key)}/file/{handle}"
 
 
-def parse_megals(output: str) -> list[MegaFile]:
+def link_forms(url: str) -> list[str]:
+    """The link, plus the older spelling of it for megatools versions that do not know the new one."""
+    m = _NEW_NODE.match(url)
+    if m:
+        return [url, f"https://mega.nz/#F!{m.group(1)}!{m.group(2)}!{m.group(3)}"]
+    return [url]
+
+
+def parse_list_output(output: str) -> list[MegaFile]:
+    """Files from `megatools dl --list <folder link>` (no sizes are printed, so size is 0)."""
     files = []
     for line in output.splitlines():
-        m = _LS_ROW.match(line.strip())
-        if not m or m.group("type") != "0":
+        m = _LIST_LINE.match(line.strip())
+        if not m:
             continue
-        path = m.group("path").strip().lstrip("/")
-        files.append(MegaFile(m.group("h"), path, os.path.basename(path), int(m.group("size"))))
+        link, path = m.group(1), m.group(2).strip()
+        handle = _FILE_IN_LINK.search(link)
+        if not handle or path.endswith("/"):
+            continue
+        path = path.lstrip("/")
+        files.append(MegaFile(handle.group(1), path, os.path.basename(path), 0))
     return files
+
+
+# ------------------------------------------------------ folder listing via the MEGA API
+
+
+def _b64d(text: str) -> bytes:
+    text = text.replace("-", "+").replace("_", "/").replace(",", "")
+    return base64.b64decode(text + "=" * (-len(text) % 4))
+
+
+def _aes(key: bytes, mode, data: bytes) -> bytes:
+    dec = Cipher(algorithms.AES(key), mode).decryptor()
+    return dec.update(data) + dec.finalize()
+
+
+def _node_name(attr_key: bytes, attr_b64: str) -> str:
+    raw = _aes(attr_key, modes.CBC(b"\0" * 16), _b64d(attr_b64)).rstrip(b"\0").decode("utf-8", "replace")
+    if not raw.startswith("MEGA{"):
+        raise ValueError("attributes did not decrypt")
+    return str(json.loads(raw[4:])["n"])
+
+
+def parse_folder_nodes(key_b64: str, nodes: list) -> list[MegaFile]:
+    """Turn the node list of a folder link into files with their full path (root folder name first)."""
+    master = _b64d(key_b64)
+    if len(master) != 16:
+        raise MegaError("the folder key in the link has the wrong length, is the link complete?")
+    info = {}
+    for n in nodes:
+        if n.get("t") not in (0, 1):  # 0 = file, 1 = folder
+            continue
+        try:
+            blob = _b64d(n["k"].split("/")[0].split(":", 1)[1])
+            node_key = _aes(master, modes.ECB(), blob)
+            if n["t"] == 0 and len(node_key) == 32:  # file key: the AES key is the XOR of both halves
+                node_key = bytes(a ^ b for a, b in zip(node_key[:16], node_key[16:]))
+            if len(node_key) != 16:
+                continue
+            info[n["h"]] = (n.get("p"), n["t"], _node_name(node_key, n["a"]), int(n.get("s") or 0))
+        except Exception:
+            continue
+    if nodes and not info:
+        raise MegaError("could not decrypt the folder contents, is the link key correct?")
+
+    def path_of(handle, depth=0):
+        parent, _, name, _ = info[handle]
+        if parent in info and depth < 64:
+            return path_of(parent, depth + 1) + "/" + name
+        return name
+
+    return [MegaFile(h, path_of(h), name, size) for h, (_, t, name, size) in info.items() if t == 0]
+
+
+def list_folder_api(ident: str, key_b64: str) -> list[MegaFile]:
+    """Blocking call: list a public folder through MEGA's API."""
+    body = json.dumps([{"a": "f", "c": 1, "r": 1}]).encode()
+    for attempt in range(3):
+        req = urllib.request.Request(
+            f"{API_URL}?id={int(time.time() * 1000) % 10 ** 9}&n={ident}", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode())
+        first = data[0] if isinstance(data, list) and data else data
+        if first == -3 and attempt < 2:  # EAGAIN, MEGA asks to retry
+            time.sleep(2)
+            continue
+        if isinstance(first, int):
+            raise MegaError(f"error {first}: {_API_ERRORS.get(first, 'unknown error')}")
+        return parse_folder_nodes(key_b64, first.get("f") or [])
+    raise MegaError("MEGA kept answering 'try again'")
 
 
 # ------------------------------------------------------------------ the pool
@@ -192,29 +285,36 @@ class MegaPool:
         if kind == "file":
             # megatools cannot list a single file link; name and size are learned on download.
             return [MegaFile(handle=ident, path="", name=f"file-{ident}", size=0)]
-        # Different megatools versions understand different link styles and command names,
-        # so try every combination until one returns files.
-        megatools = getattr(self.cfg, "megatools_bin", "megatools")
-        forms = [link, new_style(kind, ident, key)]
-        commands = [[self.cfg.megals_bin, "-l", "-R"], [megatools, "ls", "-l", "-R"]]
         problems = []
-        for cmd in commands:
-            for form in forms:
-                try:
-                    rc, out, err = await run_cmd(*cmd, form, timeout=180)
-                except OSError:
-                    problems.append(f"{cmd[0]}: not installed")
-                    break  # same binary, skip the other link style
-                except asyncio.TimeoutError:
-                    problems.append(f"{' '.join(cmd[:2])}: timed out")
-                    continue
-                files = parse_megals(out)
-                if rc == 0 and files:
-                    return files
-                text = (err or out).strip().splitlines()
-                problems.append(f"{' '.join(cmd[:2])} {'new' if form != link else 'old'} link: "
-                                f"{(text[-1] if text else 'no output')[:120]}")
-        raise MegaError("Could not list the folder. " + " | ".join(problems[-4:]))
+        # 1) MEGA's API: works with any megatools version and also tells the file sizes.
+        try:
+            files = await asyncio.to_thread(list_folder_api, ident, key)
+            if files:
+                return files
+            problems.append("MEGA API: no files in this folder")
+        except MegaError as exc:
+            problems.append(f"MEGA API: {exc}")
+        except Exception as exc:
+            problems.append(f"MEGA API: {type(exc).__name__}: {exc}"[:160])
+        # 2) megatools itself (megatools 1.11+: `megatools dl --list`); it cannot tell sizes.
+        megatools = getattr(self.cfg, "megatools_bin", "megatools")
+        url = new_style(kind, ident, key)
+        for cmd in ([megatools, "dl", "--list"], [self.cfg.megadl_bin, "--list"]):
+            name = " ".join(os.path.basename(c) for c in cmd[:2])
+            try:
+                rc, out, err = await run_cmd(*cmd, url, timeout=180)
+            except OSError:
+                problems.append(f"{name}: not installed")
+                continue
+            except asyncio.TimeoutError:
+                problems.append(f"{name}: timed out")
+                continue
+            files = parse_list_output(out)
+            if rc == 0 and files:
+                return files
+            text = (err or out).strip().splitlines()
+            problems.append(f"{name}: {(text[-1] if text else 'no output')[:100]}")
+        raise MegaError("Could not list the folder. " + " | ".join(problems))
 
     async def test_login(self, email: str, password: str):
         slot = Slot(-1, email, password)
@@ -228,10 +328,24 @@ class MegaPool:
         return False, ((err or out).strip().splitlines() or ["login failed"])[-1][:200]
 
     async def download(self, url: str, dest_dir: str, slot: Slot, on_progress=None) -> str:
-        """Download one link into dest_dir (which must be empty). Returns the file path."""
+        """Download one link into dest_dir (which must be empty). Returns the file path.
+        A link to a file inside a folder is also tried in the older spelling if the first one is refused."""
+        error = None
+        for form in link_forms(url):
+            try:
+                return await self._run_download(form, dest_dir, slot, on_progress)
+            except QuotaExceeded:
+                raise
+            except MegaError as exc:
+                error = exc
+                if str(exc).startswith("download stalled"):
+                    break
+        raise error
+
+    async def _run_download(self, url: str, dest_dir: str, slot: Slot, on_progress=None) -> str:
         os.makedirs(dest_dir, exist_ok=True)
         with self._rc_args(slot) as rc_args:
-            cmd = [self.cfg.megadl_bin, *rc_args, "--path", dest_dir]
+            cmd = [self.cfg.megadl_bin, *rc_args, "--path", os.path.join(dest_dir, "")]
             if self.cfg.mega_speed_limit_kib:
                 cmd += ["--limit-speed", str(self.cfg.mega_speed_limit_kib)]
             cmd.append(url)
